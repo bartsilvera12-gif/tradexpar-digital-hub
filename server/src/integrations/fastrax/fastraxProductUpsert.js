@@ -407,7 +407,9 @@ export async function upsertFastraxStockOnly(sb, m, opts = {}) {
   // stock y precio de lo que ya está en el catálogo. Insertar acá cualquier SKU de
   // Fastrax con precio llenaría la tienda con >5.000 productos no curados.
   if (!existing) {
-    return { ok: true, action: "skipped" };
+    // `new_sku`: informa que es un SKU de Fastrax todavía no importado (para
+    // reportarlo en la corrida), sin darlo de alta.
+    return { ok: true, action: "skipped", new_sku: true };
   }
 
   // Si el admin cambió el origen a 'tradexpar' o 'dropi' (stock propio del

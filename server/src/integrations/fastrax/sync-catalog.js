@@ -189,8 +189,11 @@ async function collectChanged(since) {
 async function applyUpserts(sb, seen) {
   // skipped = SKU de Fastrax que no está importado en el catálogo local (el alta
   // es curada, no automática), o cuyo origen ya no es 'fastrax'.
-  const stats = { reviewed: 0, updated: 0, unchanged: 0, skipped: 0, failed: 0 };
+  const stats = { reviewed: 0, updated: 0, unchanged: 0, skipped: 0, failed: 0, new_detected: 0 };
   const errors = [];
+  // SKU de Fastrax que NO están en el catálogo local (candidatos a importar con
+  // confirmación; no se dan de alta solos). Se guardan hasta 200 en meta.
+  const newSkus = [];
   // Índice del catálogo local en una sola lectura (ver loadFastraxStockIndex). Si
   // falla, se sigue como antes (consulta por SKU): la sync nunca se frena por esto.
   let index;
@@ -206,10 +209,15 @@ async function applyUpserts(sb, seen) {
       stats.failed += 1;
       if (errors.length < 20) errors.push(`${m.external_sku}: ${String(u.error || "upsert")}`);
     } else if (u.action === "updated") stats.updated += 1;
-    else if (u.action === "skipped") stats.skipped += 1;
-    else stats.unchanged += 1;
+    else if (u.action === "skipped") {
+      stats.skipped += 1;
+      if (u.new_sku) {
+        stats.new_detected += 1;
+        if (newSkus.length < 200) newSkus.push(String(m.external_sku));
+      }
+    } else stats.unchanged += 1;
   }
-  return { stats, errors };
+  return { stats, errors, newSkus };
 }
 
 /**
@@ -326,8 +334,12 @@ export async function runFastraxCatalogSync(sb, options = {}) {
     }
 
     // 2) Aplicar cambios de stock/estado.
-    const { stats, errors } = await applyUpserts(sb, collected.seen);
+    const { stats, errors, newSkus } = await applyUpserts(sb, collected.seen);
     if (errors.length) meta.upsert_errors = errors;
+    if (newSkus.length) {
+      meta.new_skus = newSkus;
+      meta.new_skus_note = "SKU de Fastrax no importados al catálogo (alta curada, requiere confirmación)";
+    }
 
     // NOTA: NO se desactivan productos por "no aparecer en el escaneo". Un ope=4
     // incompleto (cap de páginas, respuesta parcial) apagaría productos buenos y
