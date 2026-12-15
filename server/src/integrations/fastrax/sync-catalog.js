@@ -11,8 +11,10 @@
  *    exitosa (ope=99) + saldos (ope=98) de esos SKU. Se usa cada N minutos.
  *
  * La actualización automática toca stock, disponibilidad, cost/price (cuando
- * Fastrax informa precio), external_last_sync_at y CRC. NO da de alta productos
- * nuevos (el alta es curada: importación por lista/panel) ni pisa nombre/
+ * Fastrax informa precio), external_last_sync_at y CRC. Los productos que
+ * Fastrax agrega DESPUÉS del punto de partida se dan de alta solos, completos
+ * (ver `autoImportNewSkus` y `fastrax_known_skus`); los que ya existían y no se
+ * importaron siguen siendo alta curada (lista/panel). No pisa nombre/
  * categoría/imagen/descripción en el UPDATE (ver `upsertFastraxStockOnly`). Cada
  * corrida queda auditada en
  * `tradexpar.fastrax_sync_runs`. Una falla de la API no deja el catálogo a medias
@@ -30,9 +32,15 @@ import {
 } from "./client.js";
 import { loadFastraxStockIndex, upsertFastraxStockOnly } from "./fastraxProductUpsert.js";
 import { extractProductRows, fastraxRowHasStock, mapFastraxRowToProduct } from "./mapper.js";
+import { importFastraxSkusToProducts } from "./controlledCatalog.js";
 
 const DEFAULT_MAX_PAGES = 200;
 const RUNS_TABLE = "fastrax_sync_runs";
+const KNOWN_TABLE = "fastrax_known_skus";
+/** Tope de altas automáticas por corrida (el resto entra en la siguiente). */
+const AUTO_IMPORT_MAX_PER_RUN = 100;
+/** Reintentos de un alta que falló (p. ej. ope=2 sin respuesta). */
+const AUTO_IMPORT_MAX_ATTEMPTS = 3;
 
 /** Candado en memoria: un solo proceso Node, evita que auto + manual se solapen. */
 let SYNC_IN_PROGRESS = false;
@@ -213,7 +221,7 @@ async function applyUpserts(sb, seen) {
       stats.skipped += 1;
       if (u.new_sku) {
         stats.new_detected += 1;
-        if (newSkus.length < 200) newSkus.push(String(m.external_sku));
+        newSkus.push(String(m.external_sku));
       }
     } else stats.unchanged += 1;
   }
@@ -252,6 +260,105 @@ export async function getLastSyncRun(sb) {
 }
 
 /**
+ * Cantidad de SKU conocidos (0 = todavía no hay punto de partida).
+ * Si la tabla no existe (migración sin aplicar) devuelve -1: no hay alta automática.
+ * @param {import('@supabase/supabase-js').SupabaseClient} sb
+ */
+async function countKnownSkus(sb) {
+  const { count, error } = await sb.from(KNOWN_TABLE).select("sku", { count: "exact", head: true });
+  if (error) {
+    console.warn("[fastrax/sync] sin tabla de SKU conocidos; alta automática apagada:", error.message);
+    return -1;
+  }
+  return count ?? 0;
+}
+
+/** @param {import('@supabase/supabase-js').SupabaseClient} sb */
+async function loadKnownSkus(sb) {
+  /** @type {Map<string, { ok: boolean | null, attempts: number }>} */
+  const known = new Map();
+  const PAGE = 1000;
+  for (let from = 0; ; from += PAGE) {
+    const { data, error } = await sb
+      .from(KNOWN_TABLE)
+      .select("sku, auto_import_ok, auto_import_attempts")
+      .order("sku")
+      .range(from, from + PAGE - 1);
+    if (error) throw new Error(error.message);
+    for (const r of data ?? []) {
+      known.set(String(r.sku), { ok: r.auto_import_ok ?? null, attempts: Number(r.auto_import_attempts) || 0 });
+    }
+    if (!data || data.length < PAGE) break;
+  }
+  return known;
+}
+
+/**
+ * @param {import('@supabase/supabase-js').SupabaseClient} sb
+ * @param {Array<Record<string, unknown>>} rows
+ */
+async function upsertKnown(sb, rows) {
+  for (let i = 0; i < rows.length; i += 500) {
+    const { error } = await sb.from(KNOWN_TABLE).upsert(rows.slice(i, i + 500), { onConflict: "sku" });
+    if (error) throw new Error(error.message);
+  }
+}
+
+/**
+ * Alta automática de productos nuevos de Fastrax.
+ *  - `baseline`: primera vez → registra todo lo visto, sin importar nada.
+ *  - si no: los SKU sin importar que no estaban registrados (o cuya alta falló
+ *    menos de AUTO_IMPORT_MAX_ATTEMPTS veces) se importan con los datos
+ *    completos (ope=2), igual que la importación manual del panel.
+ *
+ * @param {import('@supabase/supabase-js').SupabaseClient} sb
+ * @param {{ baseline: boolean, allSeen: string[], newSkus: string[] }} p
+ */
+async function autoImportNewSkus(sb, p) {
+  const stats = { auto_imported: 0, auto_import_failed: 0 };
+  if (p.baseline) {
+    const now = new Date().toISOString();
+    await upsertKnown(sb, p.allSeen.map((sku) => ({ sku, first_seen_at: now })));
+    return { stats, meta: { auto_import_baseline: p.allSeen.length } };
+  }
+  if (p.newSkus.length === 0) return { stats };
+
+  const known = await loadKnownSkus(sb);
+  const pending = p.newSkus.filter((sku) => {
+    const k = known.get(sku);
+    if (!k) return true; // nunca visto: nuevo
+    return k.ok === false && k.attempts < AUTO_IMPORT_MAX_ATTEMPTS; // reintento
+  });
+  if (pending.length === 0) return { stats };
+
+  const batch = pending.slice(0, AUTO_IMPORT_MAX_PER_RUN);
+  const r = await importFastraxSkusToProducts(sb, batch);
+  const bySku = new Map((r.results || []).map((x) => [String(x.sku), x]));
+  const now = new Date().toISOString();
+  const rows = batch.map((sku) => {
+    const x = bySku.get(sku);
+    const ok = !!x?.ok || !!x?.skipped; // skipped = ya hay un producto local con ese SKU
+    if (x?.ok) stats.auto_imported += 1;
+    else if (!x?.skipped) stats.auto_import_failed += 1;
+    return {
+      sku,
+      auto_import_at: now,
+      auto_import_ok: ok,
+      auto_import_error: ok ? (x?.skipped ? String(x.error || "omitido") : null) : String(x?.error || "sin resultado"),
+      auto_import_attempts: (known.get(sku)?.attempts ?? 0) + 1,
+    };
+  });
+  await upsertKnown(sb, rows);
+  return {
+    stats,
+    meta: {
+      auto_imported_skus: batch.filter((sku) => bySku.get(sku)?.ok),
+      ...(pending.length > batch.length ? { auto_import_pending: pending.length - batch.length } : {}),
+    },
+  };
+}
+
+/**
  * Ejecuta una sincronización completa del catálogo Fastrax y la audita.
  *
  * @param {import('@supabase/supabase-js').SupabaseClient} sb
@@ -278,6 +385,13 @@ export async function runFastraxCatalogSync(sb, options = {}) {
     since = await getLastSuccessfulSyncAt(sb);
     if (!since) mode = "full";
   }
+
+  // Sin punto de partida de SKU conocidos: esta corrida tiene que ser full para
+  // registrar TODO el catálogo de Fastrax (el incremental solo trae lo que tiene
+  // stock y dejaría afuera productos viejos que después parecerían "nuevos").
+  const knownCount = await countKnownSkus(sb);
+  const knownBaseline = knownCount === 0;
+  if (knownBaseline) mode = "full";
 
   SYNC_IN_PROGRESS = true;
   const startedAt = new Date().toISOString();
@@ -336,8 +450,24 @@ export async function runFastraxCatalogSync(sb, options = {}) {
     // 2) Aplicar cambios de stock/estado.
     const { stats, errors, newSkus } = await applyUpserts(sb, collected.seen);
     if (errors.length) meta.upsert_errors = errors;
+
+    // 3) Alta automática de productos NUEVOS de Fastrax (ver fastrax_known_skus).
+    // Nunca frena la sincronización: si falla, queda en meta y se reintenta.
+    if (knownCount >= 0) try {
+      const auto = await autoImportNewSkus(sb, {
+        baseline: knownBaseline,
+        allSeen: [...collected.seen.keys()],
+        newSkus,
+      });
+      Object.assign(stats, auto.stats);
+      if (auto.meta) Object.assign(meta, auto.meta);
+    } catch (e) {
+      meta.auto_import_error = e instanceof Error ? e.message : String(e);
+      console.error("[fastrax/sync] alta automática:", e);
+    }
+
     if (newSkus.length) {
-      meta.new_skus = newSkus;
+      meta.new_skus = newSkus.slice(0, 200);
       meta.new_skus_note = "SKU de Fastrax no importados al catálogo (alta curada, requiere confirmación)";
     }
 
