@@ -53,7 +53,12 @@ export function StoreFooter() {
             <div className="flex flex-col gap-3 items-center sm:items-start">
               <div className="flex items-center justify-center sm:justify-start gap-2.5">
                 <Mail className="h-4 w-4 text-primary shrink-0" />
-                <span className="text-sm text-secondary-foreground/60">info@tradexpar.com</span>
+                <a
+                  href="mailto:comercial@tradexpar.com.py"
+                  className="text-sm text-secondary-foreground/60 hover:text-primary transition-colors"
+                >
+                  comercial@tradexpar.com.py
+                </a>
               </div>
               <div className="flex items-center justify-center sm:justify-start gap-2.5">
                 <Phone className="h-4 w-4 text-primary shrink-0" />
